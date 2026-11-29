@@ -36,6 +36,9 @@ def test_download_stock_data_validates_and_roundtrips_canonical_csv(
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(stock_service, "S3_SYNC_ENABLED", False)
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2025-01-20"
+    )
 
     # Raw input has IST timezone timestamps, unsorted/duplicate dates, an invalid negative price row,
     # and an extra column that should be stripped by validation before saving to CSV.
@@ -68,7 +71,7 @@ def test_download_stock_data_validates_and_roundtrips_canonical_csv(
 
     result = download_stock_data("RELIANCE.NS", period="1mo")
 
-    assert history_calls == [{"period": "1mo"}]
+    assert history_calls == [{"start": "2024-12-20", "end": "2025-01-21"}]
     assert list(result.columns) == list(CANONICAL_COLUMNS)
     assert list(result.index) == [
         pd.Timestamp("2025-01-01"),
@@ -95,6 +98,9 @@ def test_download_stock_data_forwards_period_vs_start_end_arguments(
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(stock_service, "S3_SYNC_ENABLED", False)
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2025-01-31"
+    )
 
     clean_raw = pd.DataFrame(
         {
@@ -114,12 +120,16 @@ def test_download_stock_data_forwards_period_vs_start_end_arguments(
         lambda symbol: FakeTicker(clean_raw, history_calls),
     )
 
-    # 1. Predefined period path
+    # 1. Predefined calendar period path resolves to [last_completed - 6mo, last_completed]
     _ = download_stock_data("TCS.NS", period="6mo")
-    assert history_calls[-1] == {"period": "6mo"}
+    assert history_calls[-1] == {"start": "2024-07-31", "end": "2025-02-01"}
 
-    # 2. Custom start/end path (exclusive next calendar day sent to yfinance)
-    _ = download_stock_data("TCS.NS", start="2025-01-01", end="2025-01-31")
+    # 2. Cold full-history period ("max") requests period="max" from provider
+    _ = download_stock_data("INFY.NS", period="max")
+    assert history_calls[-1] == {"period": "max"}
+
+    # 3. Custom start/end path (exclusive next calendar day sent to yfinance)
+    _ = download_stock_data("RELIANCE.NS", start="2025-01-01", end="2025-01-31")
     assert history_calls[-1] == {"start": "2025-01-01", "end": "2025-02-01"}
 
 
@@ -127,6 +137,9 @@ def test_download_stock_data_empty_or_all_invalid_skips_csv_and_s3(
     monkeypatch, tmp_path
 ):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2025-01-20"
+    )
     monkeypatch.setattr(stock_service, "S3_SYNC_ENABLED", True)
     monkeypatch.setattr(stock_service, "AWS_BUCKET_NAME", "test-bucket")
 
@@ -173,6 +186,10 @@ def test_download_stock_data_s3_optional_behavior_and_error_isolation(
     monkeypatch, tmp_path, caplog
 ):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2025-01-01"
+    )
+    monkeypatch.setattr(stock_service, "CACHE_FRESHNESS_TTL_SECONDS", 0)
 
     clean_raw = pd.DataFrame(
         {
@@ -272,6 +289,9 @@ def test_download_stock_data_persists_validated_data_and_metadata_in_sqlite(
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(stock_service, "S3_SYNC_ENABLED", False)
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2025-01-20"
+    )
 
     raw_df = pd.DataFrame(
         {
@@ -321,8 +341,15 @@ def test_download_stock_data_accumulates_sqlite_history_across_partial_fetches(
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(stock_service, "S3_SYNC_ENABLED", False)
+    monkeypatch.setattr(stock_service, "CACHE_FRESHNESS_TTL_SECONDS", 0)
+    current_last_completed = {"date": "2025-01-03"}
+    monkeypatch.setattr(
+        stock_service,
+        "_last_completed_date",
+        lambda: current_last_completed["date"],
+    )
 
-    # First call: full history fetch (period="max") with 3 trading days
+    # First call: full history fetch (period="max") with 3 trading days up to 2025-01-03
     history_batch = pd.DataFrame(
         {
             "Open": [100.0, 105.0, 110.0],
@@ -340,7 +367,8 @@ def test_download_stock_data_accumulates_sqlite_history_across_partial_fetches(
     )
     _ = download_stock_data("INFY.NS", period="max")
 
-    # Second call: 1-day fetch (e.g. POST /portfolio) updating 2025-01-03 and adding 2025-01-06
+    # Second call: 1-day stale edge refresh on 2025-01-03 updating 2025-01-03 Close to 114.0,
+    # followed by advancing last_completed to 2025-01-06 and fetching period="1d" (adding 2025-01-06)
     short_batch = pd.DataFrame(
         {
             "Open": [110.0, 114.0],
@@ -356,8 +384,11 @@ def test_download_stock_data_accumulates_sqlite_history_across_partial_fetches(
         "Ticker",
         lambda symbol: FakeTicker(short_batch, []),
     )
+    _ = download_stock_data("INFY.NS", period="1d")
+    current_last_completed["date"] = "2025-01-06"
     short_return = download_stock_data("INFY.NS", period="1d")
-    assert len(short_return) == 2
+    assert len(short_return) == 1
+    assert short_return.index[0] == pd.Timestamp("2025-01-06")
 
     # SQLite retains all 4 historical dates without truncation and keeps has_full_history=True
     repo = _get_repository()
@@ -385,17 +416,24 @@ def test_download_stock_data_empty_or_invalid_does_not_persist_or_corrupt_sqlite
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(stock_service, "S3_SYNC_ENABLED", False)
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2025-01-02"
+    )
+    monkeypatch.setattr(stock_service, "CACHE_FRESHNESS_TTL_SECONDS", 0)
 
-    # Empty fetch for unknown symbol does not create a DB file or metadata
+    # Empty fetch for unknown symbol does not persist rows, metadata, or coverage
     monkeypatch.setattr(
         stock_service.yf,
         "Ticker",
         lambda symbol: FakeTicker(pd.DataFrame(), []),
     )
     _ = download_stock_data("EMPTY.NS", period="1mo")
-    assert not (tmp_path / "data" / "market_data.db").exists()
+    repo = _get_repository()
+    assert repo.get_stock_data("EMPTY.NS").empty
+    assert repo.get_metadata("EMPTY.NS") is None
+    assert repo.is_range_covered("EMPTY.NS", "2024-12-02", "2025-01-02") is False
 
-    # Seed valid data for TCS.NS, then simulate an all-invalid fetch for TCS.NS
+    # Seed valid data for TCS.NS, then simulate an all-invalid fetch on an uncovered range for TCS.NS
     valid_batch = pd.DataFrame(
         {
             "Open": [100.0],
@@ -411,7 +449,7 @@ def test_download_stock_data_empty_or_invalid_does_not_persist_or_corrupt_sqlite
         "Ticker",
         lambda symbol: FakeTicker(valid_batch, []),
     )
-    _ = download_stock_data("TCS.NS", period="1mo")
+    _ = download_stock_data("TCS.NS", start="2025-01-01", end="2025-01-01")
     repo = _get_repository()
     meta_before = repo.get_metadata("TCS.NS")
 
@@ -430,7 +468,7 @@ def test_download_stock_data_empty_or_invalid_does_not_persist_or_corrupt_sqlite
         "Ticker",
         lambda symbol: FakeTicker(invalid_batch, []),
     )
-    res_invalid = download_stock_data("TCS.NS", period="1mo")
+    res_invalid = download_stock_data("TCS.NS", start="2025-01-02", end="2025-01-02")
     assert res_invalid.empty
 
     # Existing SQLite data and metadata for TCS.NS remain intact
@@ -512,6 +550,9 @@ def test_explicit_date_range_cache_misses_fallback_to_yfinance(
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(stock_service, "S3_SYNC_ENABLED", False)
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2025-01-06"
+    )
 
     initial_df = pd.DataFrame(
         {
@@ -558,10 +599,10 @@ def test_explicit_date_range_cache_misses_fallback_to_yfinance(
     )
     assert len(history_calls) == 4
 
-    # 5. Period-based request on cached symbol still fetches from yfinance
+    # 5. Period-based request ("1mo" -> 2024-12-06..2025-01-06) selectively fetches uncovered leading gap
     _ = download_stock_data("RELIANCE.NS", period="1mo")
     assert len(history_calls) == 5
-    assert history_calls[-1] == {"period": "1mo"}
+    assert history_calls[-1] == {"start": "2024-12-06", "end": "2025-01-02"}
 
 
 class CalendarAwareFakeTicker:
@@ -1406,7 +1447,7 @@ def test_freshness_metadata_qualification_across_service_flows(
         "Ticker",
         lambda symbol: FakeTicker(period_slice, calls),
     )
-    _ = download_stock_data("TCS.NS", period="5d")
+    _ = download_stock_data("TCS.NS", period="1d")
     tcs_meta = repo.get_metadata("TCS.NS")
     assert tcs_meta.last_synced_at == "2025-01-21T11:00:00+00:00"
     assert tcs_meta.last_refreshed_at == "2025-01-21T11:00:00+00:00"
@@ -1701,6 +1742,679 @@ def test_stale_recent_edge_refresh_error_fallback_and_empty_refresh(
     )
     pd.testing.assert_frame_equal(empty_refresh_df, seeded_df)
     assert repo.get_metadata("INFY.NS") == meta_initial
+
+
+def test_m46_period_validation_and_explicit_date_compatibility(
+    monkeypatch, tmp_path
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(stock_service, "S3_SYNC_ENABLED", False)
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2025-01-20"
+    )
+
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda *a, **kw: pytest.fail("Provider must not be called on invalid period"),
+    )
+
+    # 1. Invalid period values in period mode raise ValueError before touching provider or DB
+    for bad_period in ["2mo", "1w", "15d", "invalid", "", "   ", None, 123, ["1mo"]]:
+        with pytest.raises(ValueError):
+            download_stock_data("RELIANCE.NS", period=bad_period)
+
+    assert not (tmp_path / "data" / "market_data.db").exists()
+
+    # 2. Case/whitespace normalization for all supported periods and period=None with explicit dates
+    cal_df = _make_calendar_dataset(["2025-01-15", "2025-01-20"])
+    calls = []
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda symbol: CalendarAwareFakeTicker(cal_df, calls),
+    )
+
+    res_explicit_none_period = download_stock_data(
+        "RELIANCE.NS", period=None, start="2025-01-10", end="2025-01-20"
+    )
+    assert len(res_explicit_none_period) == 2
+
+    res_whitespace_period = download_stock_data("RELIANCE.NS", period="  1D  ")
+    assert len(res_whitespace_period) == 1
+    assert res_whitespace_period.index[0] == pd.Timestamp("2025-01-20")
+
+
+def test_m46_completed_day_clamping_across_all_period_categories_and_all_clamped_noop(
+    monkeypatch, tmp_path
+):
+    from datetime import datetime, timezone
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2025-01-20"
+    )
+    monkeypatch.setattr(
+        stock_service,
+        "_utc_now",
+        lambda: datetime(2025, 1, 21, 10, 0, 0, tzinfo=timezone.utc),
+    )
+
+    s3_uploads = []
+
+    class RecordingS3Client:
+        def upload_file(self, filename, bucket, key):
+            csv_snapshot = pd.read_csv(tmp_path / filename)
+            s3_uploads.append((filename, bucket, key, list(csv_snapshot["Date"])))
+
+    monkeypatch.setattr(stock_service, "S3_SYNC_ENABLED", True)
+    monkeypatch.setattr(stock_service, "AWS_BUCKET_NAME", "audit-bucket")
+    monkeypatch.setattr(
+        stock_service.boto3, "client", lambda *a, **kw: RecordingS3Client()
+    )
+
+    # 1. Entirely uncompleted/future response (2025-01-21 intraday, 2025-01-22 future) across 1d, 1mo, max
+    uncompleted_only = _make_calendar_dataset(["2025-01-21", "2025-01-22"])
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda symbol: FakeTicker(uncompleted_only, []),
+    )
+
+    repo = _get_repository()
+    for sym, per in [("NOOP1D.NS", "1d"), ("NOOP1M.NS", "1mo"), ("NOOPMAX.NS", "max")]:
+        res = download_stock_data(sym, period=per)
+        assert res.empty
+        assert repo.get_stock_data(sym).empty
+        assert repo.get_metadata(sym) is None
+        assert repo.is_range_covered(sym, "2025-01-01", "2025-01-20") is False
+        assert not (tmp_path / "data" / f"{sym}.csv").exists()
+
+    assert s3_uploads == []
+
+    # 2. Mixed completed + intraday + future rows across 1d, 1mo, and max
+    mixed_df = _make_calendar_dataset(
+        ["2025-01-10", "2025-01-20", "2025-01-21", "2025-01-22"]
+    )
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda symbol: FakeTicker(mixed_df, []),
+    )
+
+    for sym, per, expected_len in [
+        ("CLAMP1D.NS", "1d", 1),
+        ("CLAMP1M.NS", "1mo", 2),
+        ("CLAMPMAX.NS", "max", 2),
+    ]:
+        out = download_stock_data(sym, period=per)
+        assert len(out) == expected_len
+        assert out.index.max() == pd.Timestamp("2025-01-20")
+
+        stored = repo.get_stock_data(sym)
+        assert list(stored.index) == [
+            pd.Timestamp("2025-01-10"),
+            pd.Timestamp("2025-01-20"),
+        ]
+
+        meta = repo.get_metadata(sym)
+        assert meta is not None
+        assert meta.max_date == "2025-01-20"
+        assert meta.has_full_history is (per == "max")
+        assert repo.is_range_covered(sym, "2025-01-20", "2025-01-21") is False
+
+        csv_df = pd.read_csv(tmp_path / "data" / f"{sym}.csv")
+        assert list(csv_df["Date"]) == ["2025-01-10", "2025-01-20"]
+
+    assert len(s3_uploads) == 3
+    for _, _, _, uploaded_dates in s3_uploads:
+        assert uploaded_dates == ["2025-01-10", "2025-01-20"]
+
+
+def test_m46_calendar_periods_cache_reuse_selective_expansion_month_end_and_leap_year(
+    monkeypatch, tmp_path
+):
+    from datetime import datetime, timezone
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(stock_service, "S3_SYNC_ENABLED", False)
+    monkeypatch.setattr(stock_service, "CACHE_FRESHNESS_TTL_SECONDS", 3600)
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2025-01-20"
+    )
+    monkeypatch.setattr(
+        stock_service,
+        "_utc_now",
+        lambda: datetime(2025, 1, 21, 10, 0, 0, tzinfo=timezone.utc),
+    )
+
+    cal_df = _make_calendar_dataset(
+        [
+            "2024-10-25",
+            "2024-11-15",
+            "2024-12-05",
+            "2024-12-23",
+            "2025-01-10",
+            "2025-01-20",
+        ]
+    )
+    calls = []
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda symbol: CalendarAwareFakeTicker(cal_df, calls),
+    )
+
+    # 1. Cold 1mo fetch resolves to [2024-12-20, 2025-01-20]
+    df_1m = download_stock_data("RELIANCE.NS", period="1mo")
+    assert len(calls) == 1
+    assert calls[-1] == {"start": "2024-12-20", "end": "2025-01-21"}
+    assert list(df_1m.index) == [
+        pd.Timestamp("2024-12-23"),
+        pd.Timestamp("2025-01-10"),
+        pd.Timestamp("2025-01-20"),
+    ]
+
+    # 2. Repeat fresh 1mo request makes 0 provider calls and skips CSV/S3
+    csv_path = tmp_path / "data" / "RELIANCE.NS.csv"
+    csv_path.unlink()
+    df_1m_hit = download_stock_data("RELIANCE.NS", period="1mo")
+    assert len(calls) == 1
+    pd.testing.assert_frame_equal(df_1m_hit, df_1m)
+    assert not csv_path.exists()
+
+    # 3. 3mo request ([2024-10-20, 2025-01-20]) selectively fetches ONLY [2024-10-20, 2024-12-19]
+    df_3m = download_stock_data("RELIANCE.NS", period="3mo")
+    assert len(calls) == 2
+    assert calls[-1] == {"start": "2024-10-20", "end": "2024-12-20"}
+    assert len(df_3m) == 6
+    assert csv_path.exists()
+    assert len(pd.read_csv(csv_path)) == 6
+
+    # 4. Period-created coverage satisfies compatible explicit start/end request with 0 provider calls
+    df_explicit_sub = download_stock_data(
+        "RELIANCE.NS", start="2024-11-01", end="2025-01-10"
+    )
+    assert len(calls) == 2
+    assert list(df_explicit_sub.index) == [
+        pd.Timestamp("2024-11-15"),
+        pd.Timestamp("2024-12-05"),
+        pd.Timestamp("2024-12-23"),
+        pd.Timestamp("2025-01-10"),
+    ]
+
+    # 5. Re-requesting 1mo returns only the 1mo window while preserving full 3mo history in SQLite
+    df_1m_again = download_stock_data("RELIANCE.NS", period="1mo")
+    assert len(calls) == 2
+    assert len(df_1m_again) == 3
+    assert len(_get_repository().get_stock_data("RELIANCE.NS")) == 6
+
+    # 6. Month-end and leap-year DateOffset boundaries
+    # 2025-03-31 - 1mo -> 2025-02-28; 2024-02-29 - 1y -> 2023-02-28; 2024-03-31 - 1mo -> 2024-02-29
+    boundary_calls = []
+    boundary_df = _make_calendar_dataset(
+        ["2023-03-01", "2024-02-29", "2025-03-01"]
+    )
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda symbol: CalendarAwareFakeTicker(boundary_df, boundary_calls),
+    )
+
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2025-03-31"
+    )
+    _ = download_stock_data("MONTHEND.NS", period="1mo")
+    assert boundary_calls[-1] == {"start": "2025-02-28", "end": "2025-04-01"}
+
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2024-02-29"
+    )
+    _ = download_stock_data("LEAPYEAR.NS", period="1y")
+    assert boundary_calls[-1] == {"start": "2023-02-28", "end": "2024-03-01"}
+
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2024-03-31"
+    )
+    _ = download_stock_data("LEAPMONTH.NS", period="1mo")
+    assert boundary_calls[-1] == {"start": "2024-02-29", "end": "2024-04-01"}
+
+
+def test_m46_calendar_period_stale_edge_refresh_fallback_and_uncovered_error_propagation(
+    monkeypatch, tmp_path, caplog
+):
+    from datetime import datetime, timezone
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(stock_service, "S3_SYNC_ENABLED", False)
+    monkeypatch.setattr(stock_service, "CACHE_FRESHNESS_TTL_SECONDS", 3600)
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2025-01-20"
+    )
+
+    clock = {"now": datetime(2025, 1, 21, 9, 0, 0, tzinfo=timezone.utc)}
+    monkeypatch.setattr(stock_service, "_utc_now", lambda: clock["now"])
+
+    cal_df = _make_calendar_dataset(
+        ["2024-12-23", "2025-01-10", "2025-01-20"], base_price=100.0
+    )
+    calls = []
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda symbol: CalendarAwareFakeTicker(cal_df, calls),
+    )
+
+    initial = download_stock_data("TCS.NS", period="1mo")
+    assert len(calls) == 1
+    assert initial.loc[pd.Timestamp("2025-01-20"), "Close"] == 104.0
+
+    # 1. Advance clock past TTL -> stale 1mo refresh fetches ONLY (2025-01-20, 2025-01-20)
+    clock["now"] = datetime(2025, 1, 21, 11, 0, 0, tzinfo=timezone.utc)
+    updated_cal = cal_df.copy()
+    updated_cal.loc[pd.Timestamp("2025-01-20"), ["Open", "High", "Low", "Close"]] = [
+        180.0,
+        185.0,
+        179.0,
+        182.0,
+    ]
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda symbol: CalendarAwareFakeTicker(updated_cal, calls),
+    )
+
+    refreshed = download_stock_data("TCS.NS", period="1mo")
+    assert len(calls) == 2
+    assert calls[-1] == {"start": "2025-01-20", "end": "2025-01-21"}
+    assert len(refreshed) == 3
+    assert refreshed.loc[pd.Timestamp("2025-01-20"), "Close"] == 182.0
+
+    # 2. Stale refresh provider failure -> logs warning and serves preserved cached data
+    clock["now"] = datetime(2025, 1, 21, 13, 0, 0, tzinfo=timezone.utc)
+
+    class FailingTicker:
+        def history(self, **kwargs):
+            calls.append(kwargs)
+            raise RuntimeError("Simulated outage on period stale refresh")
+
+    monkeypatch.setattr(
+        stock_service.yf, "Ticker", lambda symbol: FailingTicker()
+    )
+    csv_path = tmp_path / "data" / "TCS.NS.csv"
+    csv_path.unlink()
+
+    with caplog.at_level(logging.WARNING, logger="app.services.stock_service"):
+        fallback = download_stock_data("TCS.NS", period="1mo")
+
+    assert len(calls) == 3
+    pd.testing.assert_frame_equal(fallback, refreshed)
+    assert not csv_path.exists()
+    assert any("Stale recent-edge refresh failed" in r.message for r in caplog.records)
+
+    # 3. Uncovered gap failure on period="3mo" (missing 2024-10-20..2024-12-19) still propagates
+    with pytest.raises(RuntimeError, match="Simulated outage on period stale refresh"):
+        download_stock_data("TCS.NS", period="3mo")
+
+
+def test_m46_1d_and_5d_fast_path_coverage_sufficiency_weekend_halted_delisted_and_ipo(
+    monkeypatch, tmp_path
+):
+    from datetime import datetime, timezone
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(stock_service, "S3_SYNC_ENABLED", False)
+    monkeypatch.setattr(stock_service, "CACHE_FRESHNESS_TTL_SECONDS", 3600)
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2025-01-20"
+    )
+    clock = {"now": datetime(2025, 1, 21, 10, 0, 0, tzinfo=timezone.utc)}
+    monkeypatch.setattr(stock_service, "_utc_now", lambda: clock["now"])
+
+    repo = _get_repository()
+
+    # 1. 1d fast path: only 3 calendar days [2025-01-18, 2025-01-20] covered and fresh with 1 bar on Jan 20
+    # -> must NOT backfill 14 days (0 provider calls)
+    repo.upsert_stock_data(
+        "FAST1D.NS",
+        validate_and_normalize_stock_data(_make_calendar_dataset(["2025-01-20"], base_price=250.0)),
+        synced_at=clock["now"],
+        coverage_start="2025-01-18",
+        coverage_end="2025-01-20",
+        mark_refreshed=True,
+    )
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda *a, **kw: pytest.fail("1d fast path must not call provider when recent edge is covered and fresh"),
+    )
+    res_1d_fast = download_stock_data("FAST1D.NS", period="1d")
+    assert len(res_1d_fast) == 1
+    assert res_1d_fast.index[0] == pd.Timestamp("2025-01-20")
+    assert res_1d_fast["Close"].iloc[0] == 250.0
+
+    # 2. 5d fast path: 8 calendar days [2025-01-13, 2025-01-20] covered and fresh with 5 trading bars
+    # -> must NOT backfill 21 days (0 provider calls)
+    five_bars_dates = ["2025-01-14", "2025-01-15", "2025-01-16", "2025-01-17", "2025-01-20"]
+    repo.upsert_stock_data(
+        "FAST5D.NS",
+        validate_and_normalize_stock_data(_make_calendar_dataset(five_bars_dates, base_price=300.0)),
+        synced_at=clock["now"],
+        coverage_start="2025-01-13",
+        coverage_end="2025-01-20",
+        mark_refreshed=True,
+    )
+    res_5d_fast = download_stock_data("FAST5D.NS", period="5d")
+    assert len(res_5d_fast) == 5
+    assert list(res_5d_fast.index) == [pd.Timestamp(d) for d in five_bars_dates]
+
+    # 3. Row count alone is NOT sufficient if coverage does not continuously span [earliest_bar, last_completed]:
+    # Seed 4 bars in [2025-01-02, 2025-01-08] and 1 bar in [2025-01-20, 2025-01-20] (total 5 rows in 21d window,
+    # but interior gap 2025-01-09..2025-01-19 is uncovered!)
+    repo.upsert_stock_data(
+        "DISJOINT5D.NS",
+        validate_and_normalize_stock_data(
+            _make_calendar_dataset(["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07"])
+        ),
+        synced_at=clock["now"],
+        coverage_start="2025-01-02",
+        coverage_end="2025-01-08",
+        mark_refreshed=False,
+    )
+    repo.upsert_stock_data(
+        "DISJOINT5D.NS",
+        validate_and_normalize_stock_data(_make_calendar_dataset(["2025-01-20"])),
+        synced_at=clock["now"],
+        coverage_start="2025-01-20",
+        coverage_end="2025-01-20",
+        mark_refreshed=True,
+    )
+
+    full_disjoint_cal = _make_calendar_dataset(
+        [
+            "2025-01-02",
+            "2025-01-03",
+            "2025-01-06",
+            "2025-01-07",
+            "2025-01-13",
+            "2025-01-14",
+            "2025-01-15",
+            "2025-01-16",
+            "2025-01-17",
+            "2025-01-20",
+        ]
+    )
+    calls = []
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda symbol: CalendarAwareFakeTicker(full_disjoint_cal, calls),
+    )
+
+    res_disjoint_5d = download_stock_data("DISJOINT5D.NS", period="5d")
+    # Fetches the uncovered leading (2024-12-30..2025-01-01) and interior (2025-01-09..2025-01-19) gaps
+    assert any(c.get("start") == "2025-01-09" and c.get("end") == "2025-01-20" for c in calls)
+    assert list(res_disjoint_5d.index) == [
+        pd.Timestamp("2025-01-14"),
+        pd.Timestamp("2025-01-15"),
+        pd.Timestamp("2025-01-16"),
+        pd.Timestamp("2025-01-17"),
+        pd.Timestamp("2025-01-20"),
+    ]
+
+    # 4. Weekend / holiday boundary + intraday row on cold 1d & 5d:
+    # last_completed is Sunday 2025-01-19; provider has bars up to Friday 2025-01-17 plus unclamped Monday 2025-01-20
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2025-01-19"
+    )
+    calls.clear()
+    res_weekend_1d = download_stock_data("WEEKEND.NS", period="1d")
+    assert len(calls) == 1
+    assert calls[-1] == {"start": "2025-01-05", "end": "2025-01-20"}
+    assert list(res_weekend_1d.index) == [pd.Timestamp("2025-01-17")]
+
+    # 5. Sparse / halted / recent IPO with only 2 bars in the 21-day window -> returns 2 bars without fabricating
+    sparse_cal = _make_calendar_dataset(["2025-01-15", "2025-01-17"])
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda symbol: CalendarAwareFakeTicker(sparse_cal, calls),
+    )
+    res_sparse_5d = download_stock_data("IPO.NS", period="5d")
+    assert list(res_sparse_5d.index) == [
+        pd.Timestamp("2025-01-15"),
+        pd.Timestamp("2025-01-17"),
+    ]
+
+    # 6. Delisted ticker with old 2023 history in SQLite but no recent bars in lookback -> returns empty canonical DF
+    repo.upsert_stock_data(
+        "DELISTED.NS",
+        validate_and_normalize_stock_data(_make_calendar_dataset(["2023-05-01", "2023-05-02"])),
+        synced_at="2023-05-03T10:00:00+00:00",
+        coverage_start="2023-05-01",
+        coverage_end="2023-05-02",
+        mark_refreshed=False,
+    )
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda symbol: FakeTicker(pd.DataFrame(), calls),
+    )
+    res_delisted_1d = download_stock_data("DELISTED.NS", period="1d")
+    assert res_delisted_1d.empty
+    assert list(res_delisted_1d.columns) == list(CANONICAL_COLUMNS)
+    # Historical 2023 rows remain preserved in SQLite
+    assert len(repo.get_stock_data("DELISTED.NS")) == 2
+
+
+def test_m46_max_full_history_cold_warm_stale_and_legacy_reconciliation(
+    monkeypatch, tmp_path, caplog
+):
+    from datetime import datetime, timezone
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(stock_service, "S3_SYNC_ENABLED", False)
+    monkeypatch.setattr(stock_service, "CACHE_FRESHNESS_TTL_SECONDS", 3600)
+    current_completed = {"date": "2025-01-20"}
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: current_completed["date"]
+    )
+    clock = {"now": datetime(2025, 1, 21, 9, 0, 0, tzinfo=timezone.utc)}
+    monkeypatch.setattr(stock_service, "_utc_now", lambda: clock["now"])
+
+    # Dataset starts at IPO date 2024-06-03 and includes an unclamped future bar 2025-01-21
+    max_cal = _make_calendar_dataset(
+        ["2024-06-03", "2024-09-16", "2025-01-10", "2025-01-20", "2025-01-21"],
+        base_price=500.0,
+    )
+    calls = []
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda symbol: CalendarAwareFakeTicker(max_cal, calls),
+    )
+
+    repo = _get_repository()
+
+    # 1. Cold max acquisition
+    cold_max = download_stock_data("MAXIPO.NS", period="max")
+    assert len(calls) == 1
+    assert calls[-1] == {"period": "max"}
+    assert list(cold_max.index) == [
+        pd.Timestamp("2024-06-03"),
+        pd.Timestamp("2024-09-16"),
+        pd.Timestamp("2025-01-10"),
+        pd.Timestamp("2025-01-20"),
+    ]
+    meta = repo.get_metadata("MAXIPO.NS")
+    assert meta.has_full_history is True
+    assert meta.min_date == "2024-06-03"
+    assert meta.max_date == "2025-01-20"
+    assert meta.last_refreshed_at == "2025-01-21T09:00:00+00:00"
+    # Coverage starts at actual min_date (2024-06-03), NOT pre-IPO
+    assert repo.is_range_covered("MAXIPO.NS", "2024-06-03", "2025-01-20") is True
+    assert repo.is_range_covered("MAXIPO.NS", "2024-01-01", "2025-01-20") is False
+
+    # 2. Warm fresh max cache hit -> 0 provider calls
+    clock["now"] = datetime(2025, 1, 21, 9, 30, 0, tzinfo=timezone.utc)
+    warm_max = download_stock_data("MAXIPO.NS", period="max")
+    assert len(calls) == 1
+    pd.testing.assert_frame_equal(warm_max, cold_max)
+
+    # 3. Warm stale max refresh -> queries ONLY 1-day recent edge (2025-01-20..2025-01-21), not period="max"
+    clock["now"] = datetime(2025, 1, 21, 11, 0, 0, tzinfo=timezone.utc)
+    stale_max = download_stock_data("MAXIPO.NS", period="max")
+    assert len(calls) == 2
+    assert calls[-1] == {"start": "2025-01-20", "end": "2025-01-21"}
+    pd.testing.assert_frame_equal(stale_max, cold_max)
+
+    # 4. Warm stale max provider failure -> falls back to cached full history
+    clock["now"] = datetime(2025, 1, 21, 13, 0, 0, tzinfo=timezone.utc)
+
+    class FailingMaxTicker:
+        def history(self, **kwargs):
+            calls.append(kwargs)
+            raise RuntimeError("Outage during stale max refresh")
+
+    monkeypatch.setattr(
+        stock_service.yf, "Ticker", lambda symbol: FailingMaxTicker()
+    )
+    with caplog.at_level(logging.WARNING, logger="app.services.stock_service"):
+        fallback_max = download_stock_data("MAXIPO.NS", period="max")
+    assert len(calls) == 3
+    pd.testing.assert_frame_equal(fallback_max, cold_max)
+
+    # 5. Legacy DB with has_full_history=True but no cached_ranges records -> reconciles via date-range pipeline
+    legacy_df = validate_and_normalize_stock_data(
+        _make_calendar_dataset(["2024-06-03", "2024-09-16", "2025-01-10"])
+    )
+    repo.upsert_stock_data(
+        "LEGACYMAX.NS",
+        legacy_df,
+        mark_full_history=True,
+        synced_at="2025-01-10T10:00:00+00:00",
+        mark_refreshed=False,
+    )
+    assert repo.get_metadata("LEGACYMAX.NS").has_full_history is True
+    assert repo.is_range_covered("LEGACYMAX.NS", "2024-06-03", "2025-01-10") is False
+
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda symbol: CalendarAwareFakeTicker(max_cal, calls),
+    )
+    reconciled_max = download_stock_data("LEGACYMAX.NS", period="max")
+    assert calls[-1] == {"start": "2024-06-03", "end": "2025-01-21"}
+    assert len(reconciled_max) == 4
+    assert repo.is_range_covered("LEGACYMAX.NS", "2024-06-03", "2025-01-20") is True
+
+    # Subsequent warm max call on reconciled legacy symbol hits cache with 0 provider calls
+    prev_call_count = len(calls)
+    _ = download_stock_data("LEGACYMAX.NS", period="max")
+    assert len(calls) == prev_call_count
+
+
+def test_m46_atomic_full_history_csv_s3_preservation_and_temp_file_cleanup(
+    monkeypatch, tmp_path
+):
+    from datetime import datetime, timezone
+
+    monkeypatch.chdir(tmp_path)
+    current_completed = {"date": "2025-01-15"}
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: current_completed["date"]
+    )
+    monkeypatch.setattr(
+        stock_service,
+        "_utc_now",
+        lambda: datetime(2025, 1, 21, 10, 0, 0, tzinfo=timezone.utc),
+    )
+
+    s3_snapshots = []
+
+    class SnapshotS3Client:
+        def upload_file(self, filename, bucket, key):
+            uploaded_df = pd.read_csv(tmp_path / filename)
+            s3_snapshots.append(list(uploaded_df["Date"]))
+
+    monkeypatch.setattr(stock_service, "S3_SYNC_ENABLED", True)
+    monkeypatch.setattr(stock_service, "AWS_BUCKET_NAME", "full-history-bucket")
+    monkeypatch.setattr(
+        stock_service.boto3, "client", lambda *a, **kw: SnapshotS3Client()
+    )
+
+    all_dates = [
+        "2025-01-02",
+        "2025-01-06",
+        "2025-01-10",
+        "2025-01-15",
+        "2025-01-20",
+        "2025-01-21",
+    ]
+    cal_df = _make_calendar_dataset(all_dates)
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda symbol: CalendarAwareFakeTicker(cal_df, []),
+    )
+
+    # 1. Seed 4 historical rows (2025-01-02..2025-01-15)
+    seed_out = download_stock_data(
+        "RELIANCE.NS", start="2025-01-01", end="2025-01-15"
+    )
+    assert len(seed_out) == 4
+    csv_path = tmp_path / "data" / "RELIANCE.NS.csv"
+    assert len(pd.read_csv(csv_path)) == 4
+    assert s3_snapshots[-1] == ["2025-01-02", "2025-01-06", "2025-01-10", "2025-01-15"]
+
+    # 2. Narrow 1-day explicit date-range request (2025-01-20..2025-01-20):
+    # Returns only 1 row, but CSV and S3 preserve all 5 accumulated SQLite rows
+    current_completed["date"] = "2025-01-20"
+    narrow_explicit = download_stock_data(
+        "RELIANCE.NS", start="2025-01-20", end="2025-01-20"
+    )
+    assert len(narrow_explicit) == 1
+    assert list(narrow_explicit.index) == [pd.Timestamp("2025-01-20")]
+    assert len(pd.read_csv(csv_path)) == 5
+    assert s3_snapshots[-1] == [
+        "2025-01-02",
+        "2025-01-06",
+        "2025-01-10",
+        "2025-01-15",
+        "2025-01-20",
+    ]
+
+    # 3. Narrow period="1d" request when last_completed advances to 2025-01-21:
+    # Returns only 1 row (2025-01-21), while CSV and S3 contain all 6 accumulated rows
+    current_completed["date"] = "2025-01-21"
+    narrow_1d = download_stock_data("RELIANCE.NS", period="1d")
+    assert len(narrow_1d) == 1
+    assert list(narrow_1d.index) == [pd.Timestamp("2025-01-21")]
+    csv_before_fail = csv_path.read_text(encoding="utf-8")
+    assert len(pd.read_csv(csv_path)) == 6
+    assert s3_snapshots[-1] == all_dates
+
+    # 4. Simulated failure before os.replace preserves existing CSV and cleans up temporary files
+    current_completed["date"] = "2025-01-22"
+    cal_with_jan22 = _make_calendar_dataset([*all_dates, "2025-01-22"])
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda symbol: CalendarAwareFakeTicker(cal_with_jan22, []),
+    )
+
+    def fail_before_replace(src, dst):
+        raise OSError("Simulated atomic rename failure")
+
+    monkeypatch.setattr(stock_service.os, "replace", fail_before_replace)
+    with pytest.raises(OSError, match="Simulated atomic rename failure"):
+        download_stock_data("RELIANCE.NS", period="1d")
+
+    # Existing CSV content is untouched and zero .tmp files remain in data/
+    assert csv_path.read_text(encoding="utf-8") == csv_before_fail
+    leftover_tmps = list((tmp_path / "data").glob("*.tmp"))
+    assert leftover_tmps == []
+
 
 
 
