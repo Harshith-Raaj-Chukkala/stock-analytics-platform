@@ -1,4 +1,6 @@
+from pathlib import Path
 from fastapi import FastAPI , HTTPException , Query
+from fastapi.responses import RedirectResponse
 from app.services.stock_service import download_stock_data, calculate_daily_returns
 from app.services.portfolio_service import Portfolio, calculate_contribution, calculate_current_value, calculate_current_weight, calculate_initial_weight, calculate_profit_loss, calculate_profit_loss_percentage, calculate_total_current_value, calculate_total_investment, calculate_total_profit_loss, calculate_total_profit_loss_percentage, calculate_transaction_cost
 from fastapi.staticfiles import StaticFiles
@@ -22,8 +24,19 @@ allowed_periods = [
     "10y",
     "max"
 ]
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "prototype_ui"
 app = FastAPI()
-app.mount("/ui", StaticFiles(directory="prototype_ui", html=True), name="prototype_ui")
+app.mount("/ui", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="prototype_ui")
+
+
+@app.get("/")
+def root():
+    return RedirectResponse(url="/ui/")
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}
 
 @app.get("/stock")
 def get_stock(

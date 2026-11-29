@@ -668,3 +668,34 @@ def test_m51_api_risk_metrics_and_history_schema_preservation(monkeypatch):
     assert multi_comp["interpretation"] is not None
 
 
+def test_m62_root_redirect_health_and_cwd_independent_static_mount(
+    monkeypatch, tmp_path
+):
+    # Ensure health check does not invoke stock downloads
+    monkeypatch.setattr(
+        "app.main.download_stock_data",
+        lambda *a, **kw: pytest.fail("download_stock_data must not be called by / or /health"),
+    )
+
+    # Change working directory outside the repository root to verify __file__-relative static mount
+    monkeypatch.chdir(tmp_path)
+
+    # 1. GET /health returns 200 {"status": "ok"}
+    res_health = client.get("/health")
+    assert res_health.status_code == 200
+    assert res_health.json() == {"status": "ok"}
+
+    # 2. GET / redirects to /ui/
+    res_root = client.get("/", follow_redirects=False)
+    assert res_root.status_code in (302, 307)
+    assert res_root.headers.get("location") == "/ui/"
+
+    # 3. Following GET / serves the frontend dashboard even from an external working directory
+    res_ui = client.get("/", follow_redirects=True)
+    assert res_ui.status_code == 200
+    assert "Stock Analytics" in res_ui.text
+    assert client.get("/ui/styles.css").status_code == 200
+    assert client.get("/ui/app.js").status_code == 200
+
+
+

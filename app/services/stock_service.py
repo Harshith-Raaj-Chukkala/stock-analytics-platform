@@ -30,6 +30,7 @@ S3_SYNC_ENABLED = os.getenv("S3_SYNC_ENABLED", "false").strip().lower() in (
     "yes",
 )
 DB_PATH = os.getenv("MARKET_DATA_DB_PATH", str(DEFAULT_DB_PATH))
+CSV_EXPORT_DIR = os.getenv("CSV_EXPORT_DIR", "data")
 MAX_SELECTIVE_GAPS = 3
 CACHE_FRESHNESS_TTL_SECONDS = int(
     os.getenv("CACHE_FRESHNESS_TTL_SECONDS", "3600")
@@ -325,7 +326,17 @@ def _export_full_history_csv_and_s3(
     if full_history.empty:
         return
 
-    data_dir = Path("data").resolve()
+    configured_dir = (
+        CSV_EXPORT_DIR
+        if CSV_EXPORT_DIR != "data"
+        else os.getenv("CSV_EXPORT_DIR", CSV_EXPORT_DIR)
+    )
+    raw_dir_str = (
+        str(configured_dir).strip()
+        if configured_dir is not None and str(configured_dir).strip()
+        else "data"
+    )
+    data_dir = Path(raw_dir_str).resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
     csv_path = (data_dir / f"{norm_symbol}.csv").resolve()
     if csv_path.parent != data_dir:
@@ -360,19 +371,20 @@ def _export_full_history_csv_and_s3(
             pass
         raise
 
-    filename = f"data/{norm_symbol}.csv"
+    s3_key = f"data/{norm_symbol}.csv"
+    local_upload_path = s3_key if raw_dir_str == "data" else str(csv_path)
     if S3_SYNC_ENABLED:
         if not AWS_BUCKET_NAME:
             logger.warning(
                 "S3_SYNC_ENABLED is true, but AWS_BUCKET_NAME is not set. Skipping S3 upload for %s.",
-                filename,
+                s3_key,
             )
         else:
             try:
                 s3 = boto3.client("s3", region_name=AWS_REGION)
-                s3.upload_file(filename, AWS_BUCKET_NAME, filename)
+                s3.upload_file(local_upload_path, AWS_BUCKET_NAME, s3_key)
             except Exception as exc:
-                logger.warning("S3 upload failed for %s: %s", filename, exc)
+                logger.warning("S3 upload failed for %s: %s", s3_key, exc)
 
 
 def download_stock_data(symbol, period="1mo", start=None, end=None):

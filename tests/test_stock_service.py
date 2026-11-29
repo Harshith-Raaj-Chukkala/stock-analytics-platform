@@ -2416,6 +2416,59 @@ def test_m46_atomic_full_history_csv_s3_preservation_and_temp_file_cleanup(
     assert leftover_tmps == []
 
 
+def test_m62_csv_export_dir_env_configuration_and_s3_compatibility(
+    monkeypatch, tmp_path
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        stock_service, "_last_completed_date", lambda: "2025-01-20"
+    )
+
+    custom_export_dir = tmp_path / "serverless_tmp" / "csv_exports"
+    monkeypatch.setenv("CSV_EXPORT_DIR", str(custom_export_dir))
+
+    uploaded = []
+
+    class CustomDirS3Client:
+        def upload_file(self, filename, bucket, key):
+            df_on_disk = pd.read_csv(filename)
+            uploaded.append((filename, bucket, key, list(df_on_disk["Date"])))
+
+    monkeypatch.setattr(stock_service, "S3_SYNC_ENABLED", True)
+    monkeypatch.setattr(stock_service, "AWS_BUCKET_NAME", "deploy-bucket")
+    monkeypatch.setattr(
+        stock_service.boto3, "client", lambda *a, **kw: CustomDirS3Client()
+    )
+
+    cal_df = _make_calendar_dataset(["2025-01-15", "2025-01-20"])
+    monkeypatch.setattr(
+        stock_service.yf,
+        "Ticker",
+        lambda symbol: CalendarAwareFakeTicker(cal_df, []),
+    )
+
+    result = download_stock_data("RELIANCE.NS", period="1mo")
+    assert len(result) == 2
+
+    # CSV is created in the configured CSV_EXPORT_DIR, not in the default data/ directory
+    expected_csv = custom_export_dir / "RELIANCE.NS.csv"
+    assert expected_csv.exists()
+    assert not (tmp_path / "data" / "RELIANCE.NS.csv").exists()
+
+    exported_df = pd.read_csv(expected_csv)
+    assert list(exported_df["Date"]) == ["2025-01-15", "2025-01-20"]
+
+    # S3 upload receives the valid local file path in CSV_EXPORT_DIR and preserves the S3 object key
+    assert len(uploaded) == 1
+    assert uploaded[0] == (
+        str(expected_csv.resolve()),
+        "deploy-bucket",
+        "data/RELIANCE.NS.csv",
+        ["2025-01-15", "2025-01-20"],
+    )
+
+
+
 
 
 
