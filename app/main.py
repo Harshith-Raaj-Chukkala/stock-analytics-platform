@@ -4,7 +4,12 @@ from app.services.portfolio_service import Portfolio, calculate_contribution, ca
 from fastapi.staticfiles import StaticFiles
 
 import numpy as np
-from app.services.analytics_service import calculate_summary, compare_stock_summaries , compare_summaries 
+from app.services.analytics_service import (
+    calculate_summary,
+    compare_stock_summaries,
+    compare_summaries,
+    enrich_with_technical_indicators,
+) 
 allowed_periods = [
     "1d",
     "5d",
@@ -74,12 +79,12 @@ def get_stock(
         print(data.tail())
         
         data = calculate_daily_returns(data)
-        data["Moving Average 20"] = data["Close"].rolling(20).mean()
         data = data.dropna(subset=["Close"])
         summary = calculate_summary(data)
-        
-        data = data.replace({np.nan: None})
-        history = data.reset_index().to_dict(orient="records")
+        history_df = enrich_with_technical_indicators(data)
+
+        history_df = history_df.replace([np.inf, -np.inf, np.nan], None)
+        history = history_df.reset_index().to_dict(orient="records")
 
         return {
     "stock": {

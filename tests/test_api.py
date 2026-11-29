@@ -552,3 +552,119 @@ def test_get_compare_stocks_start_after_end_returns_400(monkeypatch):
         )
     assert response.status_code == 400
 
+
+def test_m51_api_risk_metrics_and_history_schema_preservation(monkeypatch):
+    # 35 business days (~48 calendar days >= 30 calendar days) with a drawdown so all 5 M5.1 metrics are populated
+    closes = [100.0, 96.0] + [98.0 + i * 0.8 for i in range(33)]
+    long_df = make_raw_ohlcv_df(closes)
+
+    monkeypatch.setattr(
+        "app.main.download_stock_data",
+        lambda symbol, period="1mo", start=None, end=None: long_df.copy(),
+    )
+
+    # 1. GET /stock exposes all 5 M5.1 summary metrics and preserves all historically exposed history columns
+    res_stock = client.get("/stock", params={"symbol": "RELIANCE.NS", "period": "3mo"})
+    assert res_stock.status_code == 200
+    body = res_stock.json()
+    summary = body["summary"]
+
+    for field in (
+        "annualized_return_percent",
+        "annualized_volatility",
+        "sharpe_ratio",
+        "sortino_ratio",
+        "calmar_ratio",
+    ):
+        assert field in summary
+        assert isinstance(summary[field], float)
+
+    expected_history_columns = {
+        "Date",
+        "Open",
+        "High",
+        "Low",
+        "Close",
+        "Volume",
+        "Daily Return",
+        "Moving Average 20",
+        "EMA 12",
+        "EMA 26",
+        "MACD",
+        "Signal Line",
+        "Histogram",
+        "Standard Deviation 20",
+        "Upper Band",
+        "Lower Band",
+        "Band Width",
+        "RSI",
+    }
+    assert len(body["history"]) == 35
+    assert expected_history_columns.issubset(set(body["history"][-1].keys()))
+
+    # Short 5-day period (< 30 calendar days) serializes unavailable CAGR and Calmar as null
+    short_df = make_raw_ohlcv_df([100.0, 102.0, 101.0, 104.0, 105.0])
+    monkeypatch.setattr(
+        "app.main.download_stock_data",
+        lambda symbol, period="1mo", start=None, end=None: short_df.copy(),
+    )
+    res_short = client.get("/stock", params={"symbol": "RELIANCE.NS", "period": "5d"})
+    assert res_short.status_code == 200
+    short_summary = res_short.json()["summary"]
+    assert short_summary["annualized_return_percent"] is None
+    assert short_summary["calmar_ratio"] is None
+    assert isinstance(short_summary["annualized_volatility"], float)
+    assert isinstance(short_summary["sharpe_ratio"], float)
+    assert isinstance(short_summary["sortino_ratio"], float)
+
+    # 2. GET /compare includes annualized_return_difference and sharpe_ratio_difference
+    closes_a = [100.0, 97.0] + [98.0 + i * 0.4 for i in range(33)]
+    closes_b = [100.0, 95.0] + [97.0 + i * 1.0 for i in range(33)]
+    monkeypatch.setattr(
+        "app.main.download_stock_data",
+        lambda symbol, period="1mo", start=None, end=None: (
+            make_raw_ohlcv_df(closes_a)
+            if str(start) == "2025-01-01"
+            else make_raw_ohlcv_df(closes_b)
+        ),
+    )
+    res_compare = client.get(
+        "/compare",
+        params={
+            "symbol": "RELIANCE.NS",
+            "start_a": "2025-01-01",
+            "end_a": "2025-02-28",
+            "start_b": "2025-03-01",
+            "end_b": "2025-04-30",
+        },
+    )
+    assert res_compare.status_code == 200
+    comp_body = res_compare.json()["comparison"]
+    assert "annualized_return_difference" in comp_body
+    assert "sharpe_ratio_difference" in comp_body
+    assert isinstance(comp_body["annualized_return_difference"], float)
+    assert isinstance(comp_body["sharpe_ratio_difference"], float)
+
+    # 3. GET /compare-stocks includes highest_sharpe_ratio while preserving interpretation
+    monkeypatch.setattr(
+        "app.main.download_stock_data",
+        lambda symbol, period="1mo", start=None, end=None: (
+            make_raw_ohlcv_df(closes_a)
+            if symbol == "TCS.NS"
+            else make_raw_ohlcv_df(closes_b)
+        ),
+    )
+    res_multi = client.get(
+        "/compare-stocks",
+        params={
+            "symbols": ["TCS.NS", "INFY.NS"],
+            "start": "2025-01-01",
+            "end": "2025-02-28",
+        },
+    )
+    assert res_multi.status_code == 200
+    multi_comp = res_multi.json()["comparison"]
+    assert multi_comp["highest_sharpe_ratio"] in ("TCS.NS", "INFY.NS")
+    assert multi_comp["interpretation"] is not None
+
+
