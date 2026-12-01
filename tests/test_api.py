@@ -527,16 +527,11 @@ def test_get_compare_stocks_symbol_count_validation_and_empty_data(monkeypatch):
     )
 
 
-@pytest.mark.xfail(
-    raises=StartAfterEndAcceptedError,
-    strict=True,
-    reason="GET /compare-stocks does not validate that start <= end before calling download_stock_data",
-)
 def test_get_compare_stocks_start_after_end_returns_400(monkeypatch):
-    monkeypatch.setattr(
-        "app.main.download_stock_data",
-        lambda *args, **kwargs: make_raw_ohlcv_df([100.0, 105.0]),
-    )
+    def should_not_be_called(*args, **kwargs):
+        pytest.fail("download_stock_data should not be called when start > end")
+
+    monkeypatch.setattr("app.main.download_stock_data", should_not_be_called)
 
     response = client.get(
         "/compare-stocks",
@@ -546,11 +541,108 @@ def test_get_compare_stocks_start_after_end_returns_400(monkeypatch):
             "end": "2025-01-01",
         },
     )
-    if response.status_code == 200:
-        raise StartAfterEndAcceptedError(
-            "GET /compare-stocks returned 200 for start > end"
-        )
     assert response.status_code == 400
+    assert (
+        response.json()["detail"]
+        == "Start date must be before or equal to the end date."
+    )
+
+
+@pytest.mark.parametrize(
+    "symbols",
+    [
+        ["TCS.NS", "TCS.NS"],
+        ["TCS.NS", "tcs.ns"],
+        ["TCS.NS", "  tcs.ns  "],
+    ],
+    ids=["exact", "case-insensitive", "whitespace-padded"],
+)
+def test_get_compare_stocks_duplicate_symbols_return_400(monkeypatch, symbols):
+    def should_not_be_called(*args, **kwargs):
+        pytest.fail("download_stock_data should not be called for duplicate symbols")
+
+    monkeypatch.setattr("app.main.download_stock_data", should_not_be_called)
+
+    response = client.get(
+        "/compare-stocks",
+        params={"symbols": symbols, "start": "2025-01-01", "end": "2025-01-31"},
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Duplicate stock symbols are not allowed."
+
+
+@pytest.mark.parametrize("failing_symbol", ["TCS.NS", "INFY.NS"])
+def test_get_compare_stocks_value_error_from_download_returns_400(
+    monkeypatch, failing_symbol
+):
+    def fake_download(symbol, period="1mo", start=None, end=None):
+        if symbol == failing_symbol:
+            raise ValueError(f"Invalid or unsafe stock symbol: {symbol!r}")
+        return make_raw_ohlcv_df([100.0, 105.0])
+
+    monkeypatch.setattr("app.main.download_stock_data", fake_download)
+
+    response = client.get(
+        "/compare-stocks",
+        params={
+            "symbols": ["TCS.NS", "INFY.NS"],
+            "start": "2025-01-01",
+            "end": "2025-01-31",
+        },
+    )
+    assert response.status_code == 400
+    assert (
+        response.json()["detail"]
+        == f"Invalid or unsafe stock symbol: {failing_symbol!r}"
+    )
+
+
+def test_get_compare_stocks_unexpected_exceptions_not_converted_to_400(monkeypatch):
+    params = {
+        "symbols": ["TCS.NS", "INFY.NS"],
+        "start": "2025-01-01",
+        "end": "2025-01-31",
+    }
+    safe_client = TestClient(app, raise_server_exceptions=False)
+
+    # Non-ValueError from retrieval propagates as 500
+    def raise_runtime_error(*args, **kwargs):
+        raise RuntimeError("provider exploded")
+
+    monkeypatch.setattr("app.main.download_stock_data", raise_runtime_error)
+    assert safe_client.get("/compare-stocks", params=params).status_code == 500
+
+    # ValueError from analytics (outside the retrieval try/except) is not reclassified
+    monkeypatch.setattr(
+        "app.main.download_stock_data",
+        lambda *args, **kwargs: make_raw_ohlcv_df([100.0, 105.0]),
+    )
+
+    def raise_analytics_value_error(*args, **kwargs):
+        raise ValueError("analytics failure")
+
+    monkeypatch.setattr("app.main.calculate_summary", raise_analytics_value_error)
+    assert safe_client.get("/compare-stocks", params=params).status_code == 500
+
+
+def test_get_compare_stocks_single_day_range_is_valid(monkeypatch):
+    monkeypatch.setattr(
+        "app.main.download_stock_data",
+        lambda symbol, period="1mo", start=None, end=None: make_raw_ohlcv_df(
+            [100.0, 105.0]
+        ),
+    )
+
+    response = client.get(
+        "/compare-stocks",
+        params={
+            "symbols": ["TCS.NS", "INFY.NS"],
+            "start": "2025-01-15",
+            "end": "2025-01-15",
+        },
+    )
+    assert response.status_code == 200
+    assert set(response.json()["stocks"].keys()) == {"TCS.NS", "INFY.NS"}
 
 
 def test_m51_api_risk_metrics_and_history_schema_preservation(monkeypatch):

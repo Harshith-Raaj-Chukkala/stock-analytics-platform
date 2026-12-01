@@ -210,10 +210,32 @@ def compare_multiple_stocks(
             detail="Stock comparison requires between 2 and 5 stocks."
         )
 
+    if start > end:
+        raise HTTPException(
+            status_code=400,
+            detail="Start date must be before or equal to the end date."
+        )
+
+    seen_symbols = set()
+    for symbol in symbols:
+        symbol_key = symbol.strip().upper()
+        if symbol_key in seen_symbols:
+            raise HTTPException(
+                status_code=400,
+                detail="Duplicate stock symbols are not allowed."
+            )
+        seen_symbols.add(symbol_key)
+
     summaries = {}
 
     for symbol in symbols:
-       data = download_stock_data(symbol, start=start, end=end)
+       try:
+           data = download_stock_data(symbol, start=start, end=end)
+       except ValueError as ve:
+           raise HTTPException(
+               status_code=400,
+               detail=str(ve)
+           )
        if data.empty:
          raise HTTPException(
         status_code=404,
