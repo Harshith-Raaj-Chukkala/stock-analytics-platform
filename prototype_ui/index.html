@@ -176,11 +176,107 @@
         </div>
 
         <div id="view-compare-stocks" class="view" hidden>
-            <section class="state state--empty">
+            <section class="panel compare-controls" aria-label="Compare stocks controls">
+                <div class="compare-row">
+                    <div class="compare-block compare-block--grow">
+                        <div class="compare-block__head">
+                            <span class="field__label">Stocks to compare (2–5)</span>
+                            <span id="cs-symbol-count" class="symbol-count">2 / 5</span>
+                        </div>
+                        <div class="symbol-bar">
+                            <div id="cs-symbol-list" class="symbol-chips" aria-label="Selected stock symbols"></div>
+                            <form id="cs-add-form" class="symbol-add" autocomplete="off" novalidate>
+                                <label class="sr-only" for="cs-symbol-input">Add stock symbol</label>
+                                <input
+                                    id="cs-symbol-input"
+                                    class="field__input symbol-add__input"
+                                    type="text"
+                                    placeholder="Add symbol, e.g. INFY.NS"
+                                    spellcheck="false"
+                                    autocapitalize="characters"
+                                    maxlength="30"
+                                >
+                                <button id="cs-add-btn" class="btn" type="submit">Add</button>
+                            </form>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="compare-row compare-row--dates">
+                    <div id="cs-presets" class="segmented segmented--small" role="group" aria-label="Quick date range">
+                        <button type="button" class="segmented__btn" data-cs-months="3">3M</button>
+                        <button type="button" class="segmented__btn is-active" data-cs-months="6">6M</button>
+                        <button type="button" class="segmented__btn" data-cs-months="12">1Y</button>
+                        <button type="button" class="segmented__btn" data-cs-months="24">2Y</button>
+                    </div>
+
+                    <div class="compare-dates">
+                        <label class="field">
+                            <span class="field__label">Start</span>
+                            <input id="cs-start-date" class="field__input" type="date">
+                        </label>
+                        <label class="field">
+                            <span class="field__label">End</span>
+                            <input id="cs-end-date" class="field__input" type="date">
+                        </label>
+                        <button id="cs-compare-btn" class="btn btn--primary" type="button">Compare</button>
+                    </div>
+                </div>
+
+                <p id="cs-form-error" class="form-error" role="alert" hidden></p>
+            </section>
+
+            <section id="cs-state" class="state" aria-live="polite">
                 <div class="state__icon" aria-hidden="true"></div>
                 <h2 class="state__title">Compare Stocks</h2>
-                <p class="state__message">Multi-stock comparison (2–5 symbols over a shared date range) will be available here.</p>
+                <p class="state__message">Select 2 to 5 stock symbols and a shared date range, then click Compare.</p>
             </section>
+
+            <div id="cs-results" class="dashboard" hidden>
+                <section class="view-header" aria-label="Comparison summary">
+                    <div>
+                        <p class="view-header__eyebrow">Comparing stocks</p>
+                        <h1 id="cs-view-title" class="view-header__symbol view-header__symbol--compact"></h1>
+                    </div>
+                    <div class="view-header__meta">
+                        <span id="cs-view-range" class="pill pill--custom"></span>
+                    </div>
+                </section>
+
+                <div id="cs-interpretation" class="callout" hidden></div>
+
+                <section aria-labelledby="cs-winners-title">
+                    <h2 id="cs-winners-title" class="section-title">Comparison winners</h2>
+                    <div id="cs-winners" class="kpi-grid"></div>
+                </section>
+
+                <section class="panel" aria-labelledby="cs-table-title">
+                    <header class="panel__head">
+                        <h3 id="cs-table-title" class="panel__title">Side-by-side metrics</h3>
+                        <span class="panel__unit">Click a column header to sort · CAGR &amp; Calmar require 30+ calendar days</span>
+                    </header>
+                    <div class="table-wrap">
+                        <table id="cs-table" class="data-table">
+                            <thead id="cs-table-head"></thead>
+                            <tbody id="cs-table-body"></tbody>
+                        </table>
+                    </div>
+                </section>
+
+                <div class="chart-grid">
+                    <section class="panel panel--chart" id="panel-cs-returns">
+                        <header class="panel__head"><h3 class="panel__title">Return &amp; drawdown <span class="panel__unit">%</span></h3></header>
+                        <div id="chart-cs-returns" class="chart chart--medium"></div>
+                        <p id="empty-cs-returns" class="chart-empty" hidden></p>
+                    </section>
+
+                    <section class="panel panel--chart" id="panel-cs-ratios">
+                        <header class="panel__head"><h3 class="panel__title">Risk-adjusted ratios</h3></header>
+                        <div id="chart-cs-ratios" class="chart chart--medium"></div>
+                        <p id="empty-cs-ratios" class="chart-empty" hidden></p>
+                    </section>
+                </div>
+            </div>
         </div>
 
         <div id="view-compare-periods" class="view" hidden>
