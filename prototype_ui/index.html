@@ -21,6 +21,12 @@
                 <span class="brand__name">Stock Analytics</span>
             </div>
 
+            <nav id="mode-switcher" class="segmented mode-nav" role="group" aria-label="Dashboard mode">
+                <button type="button" class="segmented__btn is-active" data-view="single" aria-pressed="true">Single Stock</button>
+                <button type="button" class="segmented__btn" data-view="compare-stocks" aria-pressed="false">Compare Stocks</button>
+                <button type="button" class="segmented__btn" data-view="compare-periods" aria-pressed="false">Compare Periods</button>
+            </nav>
+
             <form id="search-form" class="search" autocomplete="off" novalidate>
                 <label class="sr-only" for="symbol">Stock symbol</label>
                 <input
@@ -39,6 +45,8 @@
     </header>
 
     <main class="page">
+
+        <div id="view-single" class="view">
 
         <section class="controls" aria-label="Period and date range">
             <div id="period-group" class="segmented" role="group" aria-label="Period">
@@ -163,6 +171,24 @@
                 </section>
             </div>
 
+        </div>
+
+        </div>
+
+        <div id="view-compare-stocks" class="view" hidden>
+            <section class="state state--empty">
+                <div class="state__icon" aria-hidden="true"></div>
+                <h2 class="state__title">Compare Stocks</h2>
+                <p class="state__message">Multi-stock comparison (2–5 symbols over a shared date range) will be available here.</p>
+            </section>
+        </div>
+
+        <div id="view-compare-periods" class="view" hidden>
+            <section class="state state--empty">
+                <div class="state__icon" aria-hidden="true"></div>
+                <h2 class="state__title">Compare Periods</h2>
+                <p class="state__message">Single-stock period comparison (Period A vs. Period B) will be available here.</p>
+            </section>
         </div>
     </main>
 

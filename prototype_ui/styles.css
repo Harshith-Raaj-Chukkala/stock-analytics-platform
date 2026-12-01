@@ -78,7 +78,9 @@ h1, h2, h3, p, dl, dd { margin: 0; }
     gap: 16px;
 }
 
-.brand { display: flex; align-items: center; gap: 10px; }
+.brand { display: flex; align-items: center; gap: 10px; flex: none; }
+
+.mode-nav { flex: none; }
 
 .brand__mark {
     width: 22px;
@@ -91,7 +93,7 @@ h1, h2, h3, p, dl, dd { margin: 0; }
 
 .brand__name { font-weight: 650; letter-spacing: 0.2px; font-size: 15px; }
 
-.search { display: flex; gap: 8px; flex: 0 1 460px; min-width: 0; }
+.search { display: flex; gap: 8px; flex: 0 1 380px; min-width: 0; }
 
 .search__input {
     flex: 1;
@@ -474,6 +476,8 @@ h1, h2, h3, p, dl, dd { margin: 0; }
 /* ---------- Responsive ---------- */
 
 @media (max-width: 1000px) {
+    .topbar__inner { flex-wrap: wrap; }
+    .search { flex: 1 1 100%; }
     .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .insights { grid-template-columns: minmax(0, 1fr); }
     .chart-grid { grid-template-columns: minmax(0, 1fr); }

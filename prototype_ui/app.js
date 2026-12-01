@@ -272,6 +272,10 @@
     const $ = (id) => document.getElementById(id);
 
     const els = {
+        modeSwitcher: $('mode-switcher'),
+        viewSingle: $('view-single'),
+        viewCompareStocks: $('view-compare-stocks'),
+        viewComparePeriods: $('view-compare-periods'),
         form: $('search-form'),
         symbol: $('symbol'),
         loadButton: $('load-button'),
@@ -293,6 +297,18 @@
         toggleBands: $('toggle-bands'),
     };
 
+    const VIEW_CONTAINERS = {
+        single: els.viewSingle,
+        'compare-stocks': els.viewCompareStocks,
+        'compare-periods': els.viewComparePeriods,
+    };
+
+    const viewRequests = {
+        single: { seq: 0, inflight: null },
+        'compare-stocks': { seq: 0, inflight: null },
+        'compare-periods': { seq: 0, inflight: null },
+    };
+
     const CHART_KEYS = ['price', 'volume', 'returns', 'drawdown', 'rsi', 'macd'];
     const PLOT_CONFIG = {
         responsive: true,
@@ -303,6 +319,8 @@
     const COARSE_POINTER = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
 
     const app = {
+        activeView: 'single',        // 'single' | 'compare-stocks' | 'compare-periods'
+        singleAborted: false,        // true if an in-flight Single Stock fetch was aborted by a mode switch
         mode: DEFAULT_PERIOD,        // a period value or 'custom'
         chartMode: 'line',           // 'line' | 'candles'
         showBands: false,
@@ -310,8 +328,6 @@
         summary: null,
         sharedRange: null,           // shared x-axis zoom across charts
         syncing: false,
-        requestSeq: 0,
-        inflight: null,              // { url, controller }
     };
 
     // ---------------- DOM helpers (textContent only, never innerHTML) ----------------
@@ -343,6 +359,71 @@
         els.loadButton.disabled = busy;
         els.loadButton.textContent = busy ? 'Loading…' : 'Load';
         els.form.setAttribute('aria-busy', busy ? 'true' : 'false');
+    }
+
+    // ---------------- Mode switching & per-view request lifecycle ----------------
+
+    function abortViewRequest(viewKey) {
+        const slot = viewRequests[viewKey];
+        if (!slot) return false;
+        const hadInflight = Boolean(slot.inflight);
+        slot.seq += 1;
+        if (slot.inflight) {
+            slot.inflight.controller.abort();
+            slot.inflight = null;
+        }
+        if (viewKey === 'single') {
+            setBusy(false);
+        }
+        return hadInflight;
+    }
+
+    function resizeSingleCharts() {
+        if (typeof Plotly === 'undefined' || !Plotly.Plots || typeof Plotly.Plots.resize !== 'function') return;
+        requestAnimationFrame(() => {
+            if (app.activeView !== 'single' || els.dashboard.hidden) return;
+            CHART_KEYS.forEach((key) => {
+                const node = $(`chart-${key}`);
+                if (node && node.data && !node.hidden) {
+                    try { Plotly.Plots.resize(node); } catch (_) { /* ignore */ }
+                }
+            });
+        });
+    }
+
+    function setView(view) {
+        if (!VIEW_CONTAINERS[view]) return;
+        const prevView = app.activeView;
+        if (prevView !== view) {
+            const aborted = abortViewRequest(prevView);
+            if (prevView === 'single' && aborted) {
+                app.singleAborted = true;
+            }
+        }
+        app.activeView = view;
+
+        if (els.modeSwitcher) {
+            els.modeSwitcher.querySelectorAll('[data-view]').forEach((btn) => {
+                const active = btn.dataset.view === view;
+                btn.classList.toggle('is-active', active);
+                btn.setAttribute('aria-pressed', String(active));
+            });
+        }
+
+        Object.entries(VIEW_CONTAINERS).forEach(([key, container]) => {
+            if (container) container.hidden = key !== view;
+        });
+
+        els.form.hidden = view !== 'single';
+
+        if (view === 'single' && prevView !== 'single') {
+            if (app.singleAborted) {
+                app.singleAborted = false;
+                loadStock();
+            } else if (app.series && !els.dashboard.hidden) {
+                resizeSingleCharts();
+            }
+        }
     }
 
     // ---------------- Clearing (stale-data protection) ----------------
@@ -844,15 +925,17 @@
         showFormError('');
         const request = parsed.request;
         const url = buildUrl(request);
+        const slot = viewRequests.single;
 
         // Same request already in flight: don't duplicate it.
-        if (app.inflight && app.inflight.url === url) return;
+        if (slot.inflight && slot.inflight.url === url) return;
         // A different request supersedes the one in flight.
-        if (app.inflight) app.inflight.controller.abort();
+        if (slot.inflight) slot.inflight.controller.abort();
 
-        const token = ++app.requestSeq;
+        const token = ++slot.seq;
         const controller = new AbortController();
-        app.inflight = { url, controller };
+        slot.inflight = { url, controller };
+        app.singleAborted = false;
 
         // Clear first so the previous symbol's data can never be mistaken for this one.
         clearDashboard();
@@ -868,7 +951,7 @@
             } catch (_) {
                 parsedOk = false;
             }
-            if (token !== app.requestSeq) return; // superseded
+            if (token !== slot.seq || app.activeView !== 'single') return; // superseded or switched view
 
             if (!response.ok) {
                 const err = new Error(extractDetail(parsedOk ? body : null, response.status));
@@ -882,7 +965,7 @@
             }
             renderDashboard(body, request);
         } catch (err) {
-            if (token !== app.requestSeq || (err && err.name === 'AbortError')) return;
+            if (token !== slot.seq || (err && err.name === 'AbortError') || app.activeView !== 'single') return;
             console.error('Failed to load stock data', err);
             clearDashboard();
             const message = err && err.isApi
@@ -892,8 +975,8 @@
                     : 'Something went wrong while displaying the data.');
             setState('error', `Could not load ${request.symbol}`, message);
         } finally {
-            if (token === app.requestSeq) {
-                app.inflight = null;
+            if (token === slot.seq) {
+                slot.inflight = null;
                 setBusy(false);
             }
         }
@@ -902,6 +985,14 @@
     // ---------------- Events ----------------
 
     function bindEvents() {
+        if (els.modeSwitcher) {
+            els.modeSwitcher.addEventListener('click', (ev) => {
+                const btn = ev.target.closest('[data-view]');
+                if (!btn) return;
+                setView(btn.dataset.view);
+            });
+        }
+
         // Enter in the symbol field and the Load button both submit this form.
         els.form.addEventListener('submit', (ev) => {
             ev.preventDefault();
@@ -948,6 +1039,7 @@
     function init() {
         els.symbol.value = DEFAULT_SYMBOL;
         setMode(DEFAULT_PERIOD);
+        setView('single');
         bindEvents();
         loadStock();
     }
